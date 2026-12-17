@@ -1,0 +1,19 @@
+#!/bin/bash
+# Keep the patched GRUB ahead of the stock Ubuntu entry. grub-install, which
+# package updates run, rewrites BootOrder and would otherwise boot shim again.
+set -euo pipefail
+esp=/boot/efi/EFI/ubuntu/grubx64-stable.efi
+backup=/usr/local/lib/grub/grubx64-stable.efi
+if [[ ! -f "$esp" && -f "$backup" ]]; then
+  install -m 0644 "$backup" "$esp"
+fi
+line=$(efibootmgr | awk '/GRUB stable map/{print $1; exit}')
+id=${line#Boot}
+id=${id%%\*}
+[[ -n "$id" ]] || exit 0
+order=$(efibootmgr | awk -F'[: ]+' '/^BootOrder:/{print $2}')
+[[ "$order" == "$id,"* ]] && exit 0
+rest=${order//$id,/}
+rest=${rest//,$id/}
+rest=${rest//$id/}
+efibootmgr -o "${id}${rest:+,$rest}" >/dev/null

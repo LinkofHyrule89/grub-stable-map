@@ -1,0 +1,192 @@
+--- a/include/grub/efi/efi.h	2025-07-11 09:03:40.000000000 -0600
++++ b/include/grub/efi/efi.h	2026-12-17 03:30:49.480350657 -0700
+@@ -61,6 +61,7 @@
+ 				      grub_efi_uintn_t pages);
+ void *
+ EXPORT_FUNC(grub_efi_allocate_any_pages) (grub_efi_uintn_t pages);
++void EXPORT_FUNC(grub_efi_release_stable_guard) (void);
+ void EXPORT_FUNC(grub_efi_free_pages) (grub_efi_physical_address_t address,
+ 				       grub_efi_uintn_t pages);
+ grub_efi_uintn_t EXPORT_FUNC(grub_efi_find_mmap_size) (void);
+--- a/grub-core/kern/efi/mm.c	2025-02-26 11:34:57.000000000 -0700
++++ b/grub-core/kern/efi/mm.c	2026-12-17 03:30:49.600297159 -0700
+@@ -41,6 +41,28 @@
+ /* The default heap size for GRUB itself in bytes.  */
+ #define DEFAULT_HEAP_SIZE	0x2000000
+ 
++/*
++ * Keep GRUB's EFI allocations off the top of low RAM. On the Framework 13
++ * 12th-gen Insyde firmware, allocations there move an 8KB ACPI data region
++ * and Linux then rejects the hibernation image. Pages come out of a fixed
++ * window, and the unstable band is held until the kernel is started.
++ */
++#define GRUB_STABLE_BUMP_START	0x10000000ULL
++#define GRUB_STABLE_BUMP_LIMIT	0x18000000ULL
++#define GRUB_STABLE_GUARD_LO	0x30000000ULL
++#define GRUB_STABLE_GUARD_HI	0x3c200000ULL
++
++static grub_efi_physical_address_t stable_bump = GRUB_STABLE_BUMP_START;
++
++struct stable_guard_region
++{
++  grub_efi_physical_address_t address;
++  grub_efi_uintn_t pages;
++};
++
++static struct stable_guard_region stable_guards[64];
++static int stable_nguards;
++
+ static void *finish_mmap_buf = 0;
+ static grub_efi_uintn_t finish_mmap_size = 0;
+ static grub_efi_uintn_t finish_key = 0;
+@@ -165,9 +187,113 @@
+   return (void *) ((grub_addr_t) address);
+ }
+ 
++static void *
++stable_bump_alloc (grub_efi_uintn_t pages, grub_efi_memory_type_t memtype)
++{
++  grub_efi_boot_services_t *b;
++  grub_efi_physical_address_t addr;
++  grub_efi_uint64_t bytes = PAGES_TO_BYTES (pages);
++
++  b = grub_efi_system_table->boot_services;
++
++  /* Large images (the heap, the kernel) want a 2MiB-aligned base.  */
++  if (pages >= 512)
++    {
++      grub_efi_uint64_t aligned = (stable_bump + 0x1fffffULL) & ~0x1fffffULL;
++
++      if (aligned < stable_bump || aligned + bytes > GRUB_STABLE_BUMP_LIMIT)
++	return NULL;
++      stable_bump = aligned;
++    }
++
++  if (stable_bump + bytes > GRUB_STABLE_BUMP_LIMIT)
++    return NULL;
++
++  addr = stable_bump;
++  if (b->allocate_pages (GRUB_EFI_ALLOCATE_ADDRESS, memtype, pages, &addr)
++      != GRUB_EFI_SUCCESS)
++    return NULL;
++
++  stable_bump = addr + bytes;
++  grub_efi_store_alloc (addr, pages);
++  return (void *) ((grub_addr_t) addr);
++}
++
++/* Hold the band where the ACPI data region slides, then give it back.  */
++static void
++grub_efi_reserve_stable_guard (void)
++{
++  grub_efi_boot_services_t *b;
++  grub_efi_uint8_t mapbuf[0x4000];
++  grub_efi_uintn_t map_size = sizeof (mapbuf);
++  grub_efi_uintn_t map_key = 0;
++  grub_efi_uintn_t desc_size = 0;
++  grub_efi_uint32_t desc_version = 0;
++  grub_efi_memory_descriptor_t *desc;
++  grub_efi_memory_descriptor_t *end;
++
++  b = grub_efi_system_table->boot_services;
++  if (b->get_memory_map (&map_size, (grub_efi_memory_descriptor_t *) mapbuf,
++			 &map_key, &desc_size, &desc_version)
++      != GRUB_EFI_SUCCESS || desc_size == 0)
++    return;
++
++  end = (grub_efi_memory_descriptor_t *) (mapbuf + map_size);
++  for (desc = (grub_efi_memory_descriptor_t *) mapbuf;
++       desc < end;
++       desc = NEXT_MEMORY_DESCRIPTOR (desc, desc_size))
++    {
++      grub_efi_physical_address_t start;
++      grub_efi_physical_address_t region_end;
++      grub_efi_uintn_t pages;
++
++      if (desc->type != GRUB_EFI_CONVENTIONAL_MEMORY || stable_nguards >= 64)
++	continue;
++
++      start = desc->physical_start;
++      region_end = start + PAGES_TO_BYTES (desc->num_pages);
++      if (region_end <= GRUB_STABLE_GUARD_LO || start >= GRUB_STABLE_GUARD_HI)
++	continue;
++      if (start < GRUB_STABLE_GUARD_LO)
++	start = GRUB_STABLE_GUARD_LO;
++      if (region_end > GRUB_STABLE_GUARD_HI)
++	region_end = GRUB_STABLE_GUARD_HI;
++
++      pages = BYTES_TO_PAGES_DOWN (region_end - start);
++      if (pages == 0)
++	continue;
++
++      if (b->allocate_pages (GRUB_EFI_ALLOCATE_ADDRESS, GRUB_EFI_LOADER_DATA,
++			     pages, &start) != GRUB_EFI_SUCCESS)
++	continue;
++
++      stable_guards[stable_nguards].address = start;
++      stable_guards[stable_nguards].pages = pages;
++      stable_nguards++;
++    }
++}
++
++void
++grub_efi_release_stable_guard (void)
++{
++  grub_efi_boot_services_t *b;
++  int i;
++
++  b = grub_efi_system_table->boot_services;
++  for (i = 0; i < stable_nguards; i++)
++    b->free_pages (stable_guards[i].address, stable_guards[i].pages);
++  stable_nguards = 0;
++}
++
+ void *
+ grub_efi_allocate_any_pages (grub_efi_uintn_t pages)
+ {
++  void *p;
++
++  p = stable_bump_alloc (pages, GRUB_EFI_LOADER_DATA);
++  if (p)
++    return p;
++
+   return grub_efi_allocate_pages_real (GRUB_EFI_MAX_USABLE_ADDRESS,
+ 				       pages, GRUB_EFI_ALLOCATE_MAX_ADDRESS,
+ 				       GRUB_EFI_LOADER_DATA);
+@@ -497,6 +623,17 @@
+ {
+   grub_efi_memory_descriptor_t *desc;
+ 
++  if (required_pages)
++    {
++      void *fixed = stable_bump_alloc (required_pages, GRUB_EFI_LOADER_CODE);
++
++      if (fixed)
++	{
++	  grub_mm_init_region (fixed, PAGES_TO_BYTES (required_pages));
++	  return GRUB_ERR_NONE;
++	}
++    }
++
+   for (desc = memory_map;
+        desc < memory_map_end;
+        desc = NEXT_MEMORY_DESCRIPTOR (desc, desc_size))
+@@ -659,6 +796,7 @@
+ void
+ grub_efi_mm_init (void)
+ {
++  grub_efi_reserve_stable_guard ();
+   if (grub_efi_mm_add_regions (DEFAULT_HEAP_SIZE, GRUB_MM_ADD_REGION_NONE) != GRUB_ERR_NONE)
+     grub_fatal ("%s", grub_errmsg);
+   grub_mm_add_region_fn = grub_efi_mm_add_regions;
+--- a/grub-core/loader/efi/linux.c	2025-10-28 05:19:34.000000000 -0600
++++ b/grub-core/loader/efi/linux.c	2026-12-17 03:30:49.481350211 -0700
+@@ -253,6 +253,8 @@
+   loaded_image->load_options_size = len * sizeof (grub_efi_char16_t);
+ 
+   grub_dprintf ("linux", "starting image %p\n", image_handle);
++  /* Return the held band so the kernel sees the same RAM the firmware owns.  */
++  grub_efi_release_stable_guard ();
+   status = grub_efi_start_image (image_handle, 0, NULL);
+ 
+   /* When successful, not reached */
